@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Classic YouTube Studio Analytics
 // @namespace    classic-studio-analytics
-// @version      2.6.0
+// @version      2.7.0
 // @description  Brings back the classic YouTube Studio Analytics pages for your channel and each video.
 // @match        https://studio.youtube.com/*
 // @run-at       document-idle
@@ -13,7 +13,7 @@
 // ==/UserScript==
 
 /*
- * Classic YouTube Studio Analytics  v2.6
+ * Classic YouTube Studio Analytics  v2.7
  * Replaces the new "Channel insights" page (studio.youtube.com/.../analytics/hub_overview)
  * with a classic-style Analytics page: Overview / Content / Audience / Revenue tabs,
  * metric tabs over one chart, Realtime card, Latest content, Top content table.
@@ -265,7 +265,7 @@
     if (key === 'custom') {
       const { a, b } = customDates();
       const en = addDays(b, 1), n = Math.round((fromId(en) - fromId(a)) / 864e5);
-      return { key, start: a, end: en, days: n, label: 'Custom', phrase: 'from ' + fmtDate(a, { year: undefined }) + ' to ' + fmtDate(b) };
+      return { key, start: a, end: en, days: n, label: 'Custom', phrase: 'from ' + fmtDate(a, { year: Math.floor(a / 10000) !== Math.floor(b / 10000) ? 'numeric' : undefined }) + ' to ' + fmtDate(b) };
     }
     if (key === 'pub') {
       const st = videoMeta && videoMeta.pubId ? videoMeta.pubId : 20050101;
@@ -287,7 +287,8 @@
   let videoMeta = null; // { id, title, thumb, thumbBig, published, pubId }
   function loadVideoMeta(id) {
     const T = Q(['VIDEO'], ['EXTERNAL_VIEWS'], { start: 20050101, end: addDays(todayPT(), 1) });
-    const nodes = [{ key: 'T', value: T }, { key: 'V', value: { getCreatorVideos: { mask: { videoId: true, title: true, thumbnailDetails: { all: true }, timePublishedSeconds: true, lengthSeconds: true } } } }];
+    const C = Q(['CREATOR_CONTENT_TYPE'], ['EXTERNAL_VIEWS'], { start: 20050101, end: addDays(todayPT(), 1) });
+    const nodes = [{ key: 'T', value: T }, { key: 'C', value: C }, { key: 'V', value: { getCreatorVideos: { mask: { videoId: true, title: true, thumbnailDetails: { all: true }, timePublishedSeconds: true, lengthSeconds: true } } } }];
     const connectors = [{ extractorParams: { resultKey: 'T', resultTableExtractorParams: { dimension: { type: 'VIDEO' } } }, fillerParams: { targetKey: 'V', idFillerParams: {} } }];
     return join(nodes, connectors).then((r) => {
       const v = ((r.V && (r.V.getCreatorVideos || r.V).videos) || []).find((x) => x.videoId === id) || {};
@@ -295,7 +296,9 @@
       const pub = Number(v.timePublishedSeconds || 0);
       let pubId = null;
       if (pub) { const d = new Date(new Date(pub * 1000).toLocaleString('en-US', { timeZone: 'America/Los_Angeles' })); pubId = d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate(); }
-      return { id, title: v.title || '', thumb: (th[1] || th[0] || {}).url || '', thumbBig: (th[th.length - 1] || {}).url || '', published: pub, pubId };
+      const ct = table(r.C);
+      const short = !!(ct && ct.dims[0] && ct.dims[0].indexOf('SHORTS') >= 0);
+      return { id, short, title: v.title || '', thumb: (th[1] || th[0] || {}).url || '', thumbBig: (th[th.length - 1] || {}).url || '', published: pub, pubId };
     });
   }
   const prevRange = (r) => (r.days ? { start: addDays(r.start, -r.days), end: r.start } : null);
@@ -354,8 +357,15 @@
     const t = v && v.resultTable;
     if (!t) return null;
     const dims = (t.dimensionColumns || []).map(colVals);
-    const mets = {};
-    (t.metricColumns || []).forEach((c) => { if (c.metric && !c.metric.asPercentagesOfTotal) mets[c.metric.type] = colVals(c).map(Number); });
+    const mets = {}, over90 = new Set();
+    (t.anomalyContext || []).forEach((a) => { const v = a.value || {}; if (/UNIQUES_PERIOD_LONGER_THAN_90_DAYS/.test(v.type || '')) (v.columns || []).forEach((c) => over90.add(c.type)); });
+    (t.metricColumns || []).forEach((c) => {
+      if (!c.metric || c.metric.asPercentagesOfTotal) return;
+      const vals = colVals(c).map(Number);
+      // Unique-viewer counts aren't available for periods over 90 days; YouTube flags those columns with an anomaly.
+      if (over90.has(c.metric.type)) (c.undefinedValueIndices || []).forEach((i) => { vals[i] = NaN; });
+      mets[c.metric.type] = vals;
+    });
     return { dims, mets, rows: dims.length ? dims[0].length : (Object.values(mets)[0] || []).length };
   }
 
@@ -374,7 +384,7 @@
     // YouTube's own RPM figure (the same number Studio shows), not recomputed from total views.
     rpm: { title: 'RPM', mets: ['EPM'], calc: (v) => v.EPM / 1000, big: money, full: money, money: true, ratio: true },
   };
-  const valsAt = (tb, i) => { const o = {}; for (const k in tb.mets) o[k] = tb.mets[k][i] || 0; return o; };
+  const valsAt = (tb, i) => { const o = {}; for (const k in tb.mets) { const x = tb.mets[k][i]; o[k] = Number.isNaN(x) ? NaN : (x || 0); } return o; };
 
   /* ================================================================ charts */
   function niceMax(v) { if (v <= 0) return 1; const p = Math.pow(10, Math.floor(Math.log10(v))); for (const m of [1, 2, 2.5, 4, 5, 8, 10]) if (m * p >= v) return m * p; return 10 * p; }
@@ -507,7 +517,8 @@
       let dates = tb.dims[0];
       // Revenue for the most recent day(s) isn't final yet and comes back as 0; don't draw it as a drop.
       let n = vals.length;
-      if (M[k].money) while (n > 1 && vals[n - 1] === 0) n--;
+      if (M[k].money && vals.some((x) => x > 0)) while (n > 1 && vals[n - 1] === 0) n--;
+      for (let i = 0; i < n; i++) if (!Number.isFinite(vals[i])) vals[i] = 0;
       lineChart(chart, dates.slice(0, n), vals.slice(0, n), M[k].title, M[k].full, M[k].money ? (v) => '$' + short(v) : M[k] === M.avd ? dur : undefined);
     }
     select(active);
@@ -516,12 +527,18 @@
       const cv = data.cur ? valsAt(data.cur, 0) : {}, pv = data.prev ? valsAt(data.prev, 0) : null;
       keys.forEach((k) => {
         const c = M[k].calc(cv), el = tabEls[k];
+        if (!Number.isFinite(c)) {
+          el.children[1].textContent = '—';
+          el.title = M[k].title + ': YouTube only reports this for periods of 90 days or less';
+          el.children[2].className = 'ora-mtab-delta'; el.children[2].textContent = 'Pick 90 days or less';
+          return;
+        }
         el.children[1].textContent = M[k].big(c);
         el.title = M[k].title + ': ' + M[k].full(c);
         const dEl = el.children[2];
         if (pv && range.days) {
           const p = M[k].calc(pv);
-          if (p > 0 || (k === 'subs' && p !== 0)) {
+          if (Number.isFinite(p) && p > 0 || (k === 'subs' && p !== 0)) {
             const pct = ((c - p) / Math.abs(p)) * 100, n = Math.abs(pct);
             const dir = pct >= 0 ? 'up' : 'down';
             dEl.className = 'ora-mtab-delta ora-' + dir;
@@ -771,7 +788,7 @@
     }).catch((e) => { nr.textContent = ''; nr.append(h('div', { class: 'ora-empty', text: 'Couldn’t load (' + e.message + ').' })); });
     return h('div', { class: 'ora-grid' },
       h('div', { class: 'ora-col' },
-        metricCard(['ret', 'uniq', 'subs'], range, (v, cv) => (state.kind === 'video' ? 'Your video reached ' : 'Your channel reached ') + nf(cv.ESTIMATED_UNIQUE_VIEWERS || 0) + ' viewers ' + range.phrase, state.kind === 'video' ? 'v-audience' : 'audience'),
+        metricCard(['ret', 'uniq', 'subs'], range, (v, cv) => reachedHead(cv, range), state.kind === 'video' ? 'v-audience' : 'audience'),
         barsCard('Age', 'Views · ' + range.label, age, { max: 1000 }),
         barsCard('Gender', 'Views · ' + range.label, gender, { max: 1000 })),
       h('div', { class: 'ora-col' }, realtimeCard(), nrCard, barsCard('Top geographies', 'Views · ' + range.label, geo)));
@@ -800,12 +817,19 @@
   }
   function videoCard() {
     const m = videoMeta || {};
-    return h('div', { class: 'ora-card ora-card-pad' }, h('h3', { class: 'ora-card-title', text: 'Your video' }),
+    return h('div', { class: 'ora-card ora-card-pad' }, h('h3', { class: 'ora-card-title', text: 'Your ' + noun() }),
       m.thumbBig || m.thumb ? h('img', { class: 'ora-latest-thumb', src: m.thumbBig || m.thumb, alt: '' }) : null,
       h('div', { class: 'ora-latest-title', text: m.title || '' }),
       m.published ? h('div', { class: 'ora-card-sub', text: 'Published ' + new Date(m.published * 1000).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) }) : null);
   }
-  const vHead = (word) => (v) => 'Your video got ' + nf(v) + ' ' + word + ' ';
+  const isShort = () => state.kind === 'video' && !!(videoMeta && videoMeta.short);
+  const noun = () => (state.kind !== 'video' ? 'channel' : isShort() ? 'Short' : 'video');
+  function reachedHead(cv, range) {
+    const u = cv.ESTIMATED_UNIQUE_VIEWERS;
+    if (!Number.isFinite(u)) return 'YouTube only counts unique viewers for periods of 90 days or less';
+    return 'Your ' + noun() + ' reached ' + nf(u || 0) + ' viewers ' + range.phrase;
+  }
+  const vHead = (word) => (v) => 'Your ' + noun() + ' got ' + nf(v) + ' ' + word + ' ';
   function vOverview(range) {
     return h('div', { class: 'ora-grid' },
       h('div', { class: 'ora-col' }, metricCard(['views', 'eng', 'watch', 'subs', 'rev'], range, (v) => vHead('views')(v) + range.phrase, 'v-overview')),
@@ -826,7 +850,7 @@
       h('div', { class: 'ora-col' }, realtimeCard()));
   }
   const vAudience = (range) => audiencePage(range);
-  const vRevenue2 = (range) => wide(metricCard(['rev', 'rpm', 'eng'], range, (v) => 'Your video made ' + money(v) + ' ' + range.phrase, 'v-revenue'));
+  const vRevenue2 = (range) => wide(metricCard(['rev', 'rpm', 'eng'], range, (v) => 'Your ' + noun() + ' made ' + money(v) + ' ' + range.phrase, 'v-revenue'));
   function vRevenue(range) {
     const sources = byDim('EARNINGS_SOURCE_GROUPED', 'TOTAL_ESTIMATED_EARNINGS', range, 20).then((rows) => {
       const tot = rows.reduce((a, b) => a + b.v, 0);
@@ -842,12 +866,15 @@
     h('div', { class: 'ora-grid2' },
       detailCard('Top YouTube search terms', 'YT_SEARCH', range),
       detailCard('Top external sources', 'EXT_URL', range)));
-  const cAudience = (range) => wide(metricCard(['ret', 'uniq', 'subs'], range, (v, cv) => 'Your channel reached ' + nf(cv.ESTIMATED_UNIQUE_VIEWERS || 0) + ' viewers ' + range.phrase, 'audience'));
+  const cAudience = (range) => wide(metricCard(['ret', 'uniq', 'subs'], range, (v, cv) => reachedHead(cv, range), 'audience'));
   const cRevenue = (range) => wide(metricCard(['rev', 'rpm', 'eng'], range, (v) => 'Your channel made ' + money(v) + ' ' + range.phrase, 'revenue'));
-  const vReach2 = (range) => wide(metricCard(['impr', 'ctr', 'views', 'uniq'], range, (v) => 'Your video was shown ' + nf(v) + ' times ' + range.phrase, 'v-reach'));
-  const vEng2 = (range) => wide(metricCard(['watch', 'avd'], range, (v) => 'Viewers watched this video for ' + nf(v, 1) + ' hours ' + range.phrase, 'v-engagement'));
-  const vAud2 = (range) => wide(metricCard(['ret', 'uniq', 'subs'], range, (v, cv) => 'Your video reached ' + nf(cv.ESTIMATED_UNIQUE_VIEWERS || 0) + ' viewers ' + range.phrase, 'v-audience'));
-  const vRev2 = (range) => wide(metricCard(['rev', 'rpm', 'eng'], range, (v) => 'Your video made ' + money(v) + ' ' + range.phrase, 'v-revenue'));
+  // Shorts are served in the Shorts feed, not by thumbnail, so thumbnail impressions/CTR mean little for them.
+  const vReach2 = (range) => wide(isShort()
+    ? metricCard(['views', 'eng', 'uniq'], range, (v) => vHead('views')(v) + range.phrase, 'v-reach-short')
+    : metricCard(['impr', 'ctr', 'views', 'uniq'], range, (v) => 'Your video was shown ' + nf(v) + ' times ' + range.phrase, 'v-reach'));
+  const vEng2 = (range) => wide(metricCard(isShort() ? ['watch', 'avd', 'eng'] : ['watch', 'avd'], range, (v) => 'Viewers watched this ' + noun() + ' for ' + nf(v, 1) + ' hours ' + range.phrase, 'v-engagement'));
+  const vAud2 = (range) => wide(metricCard(['ret', 'uniq', 'subs'], range, (v, cv) => reachedHead(cv, range), 'v-audience'));
+  const vRev2 = (range) => wide(metricCard(['rev', 'rpm', 'eng'], range, (v) => 'Your ' + noun() + ' made ' + money(v) + ' ' + range.phrase, 'v-revenue'));
   const CHANNEL_PAGES = { overview: ['Overview', overview], content: ['Content', cContent], audience: ['Audience', cAudience], revenue: ['Revenue', cRevenue], research: ['Research', null] };
   const VIDEO_PAGES = { overview: ['Overview', vOverview], reach: ['Reach', vReach2], engagement: ['Engagement', vEng2], audience: ['Audience', vAud2], revenue: ['Revenue', vRevenue2] };
   let PAGES = CHANNEL_PAGES;
@@ -887,7 +914,7 @@
       h('div', { class: 'ora-head' }, h('h1', { class: 'ora-title', text: state.kind === 'video' ? 'Video analytics' : 'Channel analytics' }),
         h('div', { class: 'ora-head-actions' }, h('button', { class: 'ora-btn', text: 'Advanced mode', onclick: openAdvanced }))),
       h('div', { class: 'ora-tabsrow' }, tabs,
-        h('div', { class: 'ora-range', style: PAGES[state.tab][1] ? '' : 'visibility:hidden' }, h('div', { class: 'ora-range-dates', text: fmtDate(Math.max(r.start, 20050101), { year: r.key === 'life' ? 'numeric' : undefined }) + ' – ' + fmtDate(addDays(r.end, -1)) }), sel,
+        h('div', { class: 'ora-range', style: PAGES[state.tab][1] ? '' : 'visibility:hidden' }, h('div', { class: 'ora-range-dates', text: fmtDate(Math.max(r.start, 20050101), { year: r.key === 'life' || Math.floor(Math.max(r.start, 20050101) / 10000) !== Math.floor(addDays(r.end, -1) / 10000) ? 'numeric' : undefined }) + ' – ' + fmtDate(addDays(r.end, -1)) }), sel,
           r.key === 'custom' ? customPicker() : null)),
       PAGES[state.tab][1] ? h('div', { class: 'ora-body' }, PAGES[state.tab][1](r)) : null);
     return root;
